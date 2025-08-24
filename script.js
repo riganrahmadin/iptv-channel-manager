@@ -448,8 +448,197 @@ class IPTVManager {
         const channel = this.channels.find(ch => ch.id === channelId);
         if (!channel) return;
         
+        console.log('Playing channel:', channel.name, 'URL:', channel.url);
+        
         this.playerTitle.textContent = channel.name;
-        this.videoPlayer.src = channel.url;
+        
+        // Clear previous event listeners to avoid multiple triggers
+        this.videoPlayer.onerror = null;
+        this.videoPlayer.onloadstart = null;
+        this.videoPlayer.oncanplay = null;
+        this.videoPlayer.onloadeddata = null;
+        this.videoPlayer.onloadedmetadata = null;
+        this.videoPlayer.onabort = null;
+        this.videoPlayer.onstalled = null;
+        
+        // Clear previous source
+        this.videoPlayer.src = '';
+        this.videoPlayer.load();
+        
+        // Set new source with CORS proxy if needed
+        let videoUrl = channel.url;
+        
+        // Define CORS proxies for fallback
+        const corsProxies = [
+            'https://cors-anywhere.herokuapp.com/',
+            'https://api.allorigins.win/raw?url=',
+            'https://corsproxy.io/?'
+        ];
+        
+        // Check if it's an M3U8 stream and use HLS.js if supported
+        if (channel.url.includes('.m3u8') && typeof Hls !== 'undefined') {
+            if (Hls.isSupported()) {
+                console.log('Using HLS.js for M3U8 stream');
+                this.showToast('Menggunakan HLS.js untuk stream M3U8...', 'info');
+                
+                // Destroy existing HLS instance if any
+                if (this.hls) {
+                    this.hls.destroy();
+                }
+                
+                this.hls = new Hls({
+                    enableWorker: true,
+                    lowLatencyMode: true,
+                    backBufferLength: 90
+                });
+                
+                // Try original URL first
+                let hlsUrl = channel.url;
+                let proxyAttempt = -1; // -1 means original URL, 0+ means proxy index
+                
+                const tryHlsLoad = (url) => {
+                    console.log('Trying HLS URL:', url);
+                    this.hls.loadSource(url);
+                    this.hls.attachMedia(this.videoPlayer);
+                };
+                
+                this.hls.on(Hls.Events.MANIFEST_PARSED, () => {
+                    console.log('HLS manifest parsed successfully');
+                    this.showToast(`Stream M3U8 siap diputar: ${channel.name}`, 'success');
+                });
+                
+                this.hls.on(Hls.Events.ERROR, (event, data) => {
+                    console.error('HLS error:', data);
+                    if (data.fatal) {
+                        switch (data.type) {
+                            case Hls.ErrorTypes.NETWORK_ERROR:
+                                // Try CORS proxy if original URL failed
+                                if (proxyAttempt < corsProxies.length - 1) {
+                                    proxyAttempt++;
+                                    const proxyUrl = corsProxies[proxyAttempt] + encodeURIComponent(channel.url);
+                                    console.log(`HLS Network error, trying CORS proxy (${proxyAttempt + 1}/${corsProxies.length}):`, proxyUrl);
+                                    this.showToast(`Mencoba CORS proxy untuk HLS (${proxyAttempt + 1}/${corsProxies.length})...`, 'info');
+                                    
+                                    // Destroy and recreate HLS instance
+                                    this.hls.destroy();
+                                    this.hls = new Hls({
+                                        enableWorker: true,
+                                        lowLatencyMode: true,
+                                        backBufferLength: 90
+                                    });
+                                    
+                                    // Re-attach event listeners
+                                    this.hls.on(Hls.Events.MANIFEST_PARSED, () => {
+                                        console.log('HLS manifest parsed successfully with proxy');
+                                        this.showToast(`Stream M3U8 siap diputar: ${channel.name}`, 'success');
+                                    });
+                                    
+                                    this.hls.on(Hls.Events.ERROR, arguments.callee); // Re-attach this error handler
+                                    
+                                    tryHlsLoad(proxyUrl);
+                                } else {
+                                    console.log('All HLS proxies failed');
+                                    this.showToast('Semua proxy HLS gagal. Coba buka di VLC.', 'error');
+                                    this.addVLCOption(channel);
+                                }
+                                break;
+                            case Hls.ErrorTypes.MEDIA_ERROR:
+                                console.log('Media error, trying to recover...');
+                                this.hls.recoverMediaError();
+                                break;
+                            default:
+                                console.log('Fatal HLS error, cannot recover');
+                                this.showToast('Error fatal pada stream HLS. Coba buka di VLC.', 'error');
+                                this.addVLCOption(channel);
+                                break;
+                        }
+                    }
+                });
+                
+                // Start with original URL
+                tryHlsLoad(hlsUrl);
+                
+            } else if (this.videoPlayer.canPlayType('application/vnd.apple.mpegurl')) {
+                // Native HLS support (Safari) - try with CORS proxy if needed
+                console.log('Using native HLS support');
+                if (this.needsCorsProxy(channel.url)) {
+                    videoUrl = corsProxies[0] + encodeURIComponent(channel.url);
+                    console.log('Using CORS proxy for native HLS:', videoUrl);
+                    this.showToast('Menggunakan CORS proxy untuk HLS native...', 'info');
+                } else {
+                    videoUrl = channel.url;
+                }
+                this.videoPlayer.src = videoUrl;
+            } else {
+                console.log('HLS not supported, falling back to regular video');
+                if (this.needsCorsProxy(channel.url)) {
+                    videoUrl = corsProxies[0] + encodeURIComponent(channel.url);
+                    console.log('Using CORS proxy for fallback video:', videoUrl);
+                    this.showToast('Menggunakan CORS proxy untuk video fallback...', 'info');
+                } else {
+                    videoUrl = channel.url;
+                }
+                this.videoPlayer.src = videoUrl;
+            }
+        } else {
+            // Regular video file - apply CORS proxy if needed
+            if (this.needsCorsProxy(channel.url)) {
+                videoUrl = corsProxies[0] + encodeURIComponent(channel.url);
+                console.log('Using CORS proxy for regular video:', videoUrl);
+                this.showToast('Menggunakan CORS proxy untuk video...', 'info');
+            }
+            this.videoPlayer.src = videoUrl;
+        }
+        
+        // Add comprehensive event listeners for debugging
+        let hasShownError = false;
+        
+        this.videoPlayer.onerror = (e) => {
+            console.error('Video error:', e, 'Error code:', this.videoPlayer.error?.code, 'Error message:', this.videoPlayer.error?.message);
+            
+            if (!hasShownError) {
+                hasShownError = true;
+                let errorMsg = 'Stream tidak dapat diputar di browser';
+                if (this.videoPlayer.error) {
+                    switch(this.videoPlayer.error.code) {
+                        case 1: errorMsg += ' (MEDIA_ERR_ABORTED)'; break;
+                        case 2: errorMsg += ' (MEDIA_ERR_NETWORK)'; break;
+                        case 3: errorMsg += ' (MEDIA_ERR_DECODE)'; break;
+                        case 4: errorMsg += ' (MEDIA_ERR_SRC_NOT_SUPPORTED)'; break;
+                    }
+                }
+                
+                this.showToast(errorMsg + '. Coba buka di VLC.', 'warning');
+                this.addVLCOption(channel);
+            }
+        };
+        
+        this.videoPlayer.onloadstart = () => {
+            console.log('Video load started for:', channel.name);
+            this.showToast('Memuat stream...', 'info');
+        };
+        
+        this.videoPlayer.onloadedmetadata = () => {
+            console.log('Video metadata loaded for:', channel.name);
+        };
+        
+        this.videoPlayer.oncanplay = () => {
+            console.log('Video can play:', channel.name);
+            this.showToast(`Berhasil memuat: ${channel.name}`, 'success');
+        };
+        
+        this.videoPlayer.onabort = () => {
+            console.log('Video loading aborted for:', channel.name);
+        };
+        
+        this.videoPlayer.onstalled = () => {
+            console.log('Video stalled for:', channel.name);
+            this.showToast('Stream terputus, mencoba kembali...', 'warning');
+        };
+        
+        // Try to load the video
+        this.videoPlayer.load();
+        
         this.playerModal.style.display = 'flex';
         
         // Add fade-in animation
@@ -458,11 +647,105 @@ class IPTVManager {
         this.showToast(`Memutar: ${channel.name}`, 'success');
     }
 
+    needsCorsProxy(url) {
+        try {
+            const urlObj = new URL(url);
+            const currentHost = window.location.hostname;
+            
+            // If it's localhost or same origin, no proxy needed
+            if (urlObj.hostname === currentHost || 
+                urlObj.hostname === 'localhost' || 
+                urlObj.hostname === '127.0.0.1') {
+                return false;
+            }
+            
+            // If it's HTTP and we're on HTTPS, might need proxy
+            if (urlObj.protocol === 'http:' && window.location.protocol === 'https:') {
+                return true;
+            }
+            
+            // For external domains, assume CORS proxy is needed
+            return true;
+        } catch (e) {
+            console.error('Error parsing URL:', e);
+            return false;
+        }
+    }
+
     closeVideoPlayer() {
         this.playerModal.style.display = 'none';
         this.videoPlayer.pause();
         this.videoPlayer.src = '';
+        
+        // Destroy HLS instance if exists
+        if (this.hls) {
+            this.hls.destroy();
+            this.hls = null;
+        }
+        
+        // Clear all event listeners
+        this.videoPlayer.onerror = null;
+        this.videoPlayer.onloadstart = null;
+        this.videoPlayer.oncanplay = null;
+        this.videoPlayer.onloadeddata = null;
+        this.videoPlayer.onloadedmetadata = null;
+        this.videoPlayer.onabort = null;
+        this.videoPlayer.onstalled = null;
+        
+        this.videoPlayer.load();
         this.playerModal.classList.remove('fade-in');
+        
+        // Remove VLC option if exists
+        const vlcOption = document.querySelector('.vlc-option');
+        if (vlcOption) {
+            vlcOption.remove();
+        }
+    }
+
+    addVLCOption(channel) {
+        // Remove existing VLC option
+        const existingOption = document.querySelector('.vlc-option');
+        if (existingOption) {
+            existingOption.remove();
+        }
+        
+        // Create VLC option
+        const vlcOption = document.createElement('div');
+        vlcOption.className = 'vlc-option';
+        vlcOption.innerHTML = `
+            <div class="vlc-info">
+                <i class="fas fa-exclamation-triangle"></i>
+                <p>Stream tidak dapat diputar di browser. Gunakan VLC Media Player untuk hasil terbaik.</p>
+                <div class="vlc-buttons">
+                    <button class="vlc-btn copy-url" data-url="${channel.url}">
+                        <i class="fas fa-copy"></i> Copy URL
+                    </button>
+                    <button class="vlc-btn open-vlc" data-url="${channel.url}">
+                        <i class="fas fa-external-link-alt"></i> Buka di VLC
+                    </button>
+                </div>
+            </div>
+        `;
+        
+        // Add to modal body
+        const modalBody = this.playerModal.querySelector('.modal-body');
+        modalBody.appendChild(vlcOption);
+        
+        // Add event listeners
+        vlcOption.querySelector('.copy-url').addEventListener('click', () => {
+            navigator.clipboard.writeText(channel.url).then(() => {
+                this.showToast('URL berhasil disalin ke clipboard', 'success');
+            }).catch(() => {
+                this.showToast('Gagal menyalin URL', 'error');
+            });
+        });
+        
+        vlcOption.querySelector('.open-vlc').addEventListener('click', () => {
+            // Try to open in VLC using vlc:// protocol
+            const vlcUrl = `vlc://${channel.url}`;
+            window.open(vlcUrl, '_blank');
+            this.showToast('Mencoba membuka di VLC...', 'info');
+        });
     }
 
     toggleFavorite(channelId) {
